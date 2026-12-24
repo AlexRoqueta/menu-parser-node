@@ -25,7 +25,7 @@ export class RenderUnavailableError extends Error {
 export type RenderPdfOptions = {
   /** DPI for rasterization. 150 is a good readability/size trade-off. */
   dpi?: number;
-  /** 1-indexed page range. When omitted every page is rendered. */
+  /** 1-indexed page range. Defaults to the first `maxPages` pages. */
   firstPage?: number;
   lastPage?: number;
   /** Override the binary used (mostly for tests). Default `pdftoppm`. */
@@ -35,7 +35,30 @@ export type RenderPdfOptions = {
 };
 
 const DEFAULT_DPI = 150;
-const DEFAULT_MAX_PAGES = 12;
+const DEFAULT_MAX_PAGES = 30;
+const RENDER_TIMEOUT_MS = 60_000;
+
+/** Page limit for one upload (env PDF_MAX_PAGES, default 30). */
+export function maxPdfPages(): number {
+  const n = Number(process.env.PDF_MAX_PAGES);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_MAX_PAGES;
+}
+
+/** Page count via poppler's `pdfinfo`; null when it cannot be determined. */
+export function pdfPageCount(buffer: Buffer): Promise<number | null> {
+  return new Promise((resolve) => {
+    const proc = spawn('pdfinfo', ['-'], { stdio: ['pipe', 'pipe', 'ignore'], timeout: RENDER_TIMEOUT_MS });
+    let out = '';
+    proc.stdout.on('data', (c) => (out += c));
+    proc.stdin.on('error', () => undefined);
+    proc.on('error', () => resolve(null));
+    proc.on('close', () => {
+      const m = out.match(/^Pages:\s+(\d+)/m);
+      resolve(m ? Number(m[1]) : null);
+    });
+    proc.stdin.end(buffer);
+  });
+}
 
 /**
  * Render a PDF buffer to PNG buffers, one per page.
@@ -49,7 +72,7 @@ export async function renderPdfPagesToPng(
 ): Promise<Buffer[]> {
   const dpi = options.dpi ?? DEFAULT_DPI;
   const binary = options.binary ?? 'pdftoppm';
-  const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
+  const maxPages = options.maxPages ?? maxPdfPages();
 
   const dir = await mkdtemp(path.join(tmpdir(), 'menu-pdf-render-'));
   const inputPath = path.join(dir, 'input.pdf');
@@ -57,8 +80,10 @@ export async function renderPdfPagesToPng(
   try {
     await writeFile(inputPath, buffer);
     const args = ['-png', '-r', String(dpi)];
-    if (options.firstPage) args.push('-f', String(options.firstPage));
-    if (options.lastPage) args.push('-l', String(options.lastPage));
+    // Limit at render time so extra pages never cost CPU, disk or memory.
+    const first = options.firstPage ?? 1;
+    const last = Math.min(options.lastPage ?? Infinity, first + maxPages - 1);
+    args.push('-f', String(first), '-l', String(last));
     args.push(inputPath, outputPrefix);
 
     await runBinary(binary, args);
@@ -67,9 +92,8 @@ export async function renderPdfPagesToPng(
     const pageFiles = entries
       .filter((f) => f.startsWith('page') && f.endsWith('.png'))
       .sort();
-    const limited = pageFiles.slice(0, maxPages);
     const buffers: Buffer[] = [];
-    for (const f of limited) {
+    for (const f of pageFiles) {
       buffers.push(await readFile(path.join(dir, f)));
     }
     return buffers;
@@ -82,7 +106,7 @@ function runBinary(binary: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     let proc;
     try {
-      proc = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      proc = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: RENDER_TIMEOUT_MS });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {

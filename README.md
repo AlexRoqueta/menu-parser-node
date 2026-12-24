@@ -40,6 +40,18 @@ For local development with hot reload:
 npm run dev
 ```
 
+## Tests
+
+`npm test` runs the offline tests (mocked model) and the validation scripts.
+PDF tests need `poppler-utils` and `imagemagick`.
+
+## Uploads, warnings and errors
+
+Accepted uploads are PDF, PNG, JPEG, WebP and GIF, identified by content (15 MB
+maximum). Parse responses include `warnings` (strings), `pagesTotal` and
+`pagesProcessed`. PDF pages with little text are read as images. Errors are
+`{ "error": "..." }`; rate limiting returns status 429.
+
 ## Validate the LLM pipelines
 
 Both validation scripts run without spending tokens by default — they exercise
@@ -70,13 +82,20 @@ You can also force the deterministic path on the live API by appending
 
 Set these environment variables in Render (or your host):
 
-| Variable             | Required | Default                  | Notes                                                                              |
-| -------------------- | -------- | ------------------------ | ---------------------------------------------------------------------------------- |
-| `OPENAI_API_KEY`     | yes\*    | —                        | Required to use the LLM extractors. Without it both endpoints fall back to regex.  |
-| `WINE_PARSER_MODEL`  | no       | `gpt-4o-mini`            | Chat-completions model for `/parse-wine-list`. Must support JSON response format.  |
-| `MENU_PARSER_MODEL`  | no       | `gpt-4o-mini`            | Chat-completions model for `/parse-menu`. Must support JSON response format.       |
-| `OPENAI_BASE_URL`    | no       | `https://api.openai.com` | Override for Azure OpenAI or compatible proxies.                                   |
-| `PORT`               | no       | `3000`                   | Bound listen port.                                                                 |
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | — | Needed for AI extraction and for reading scans and images. |
+| `MENU_PARSER_MODEL`, `WINE_PARSER_MODEL` | `gpt-6.1-terra` | Retired names such as `gpt-4o-mini` are replaced with the default and logged. |
+| `MENU_PARSER_REASONING_EFFORT`, `WINE_PARSER_REASONING_EFFORT`, `LLM_REASONING_EFFORT` | `medium` | `none`, `low`, `medium`, `high`, `xhigh`, `max`. |
+| `LLM_TIMEOUT_MS`, `LLM_MAX_RETRIES` | `180000`, `2` | Per model request. |
+| `PDF_MAX_PAGES` | `30` | Extra pages are skipped and reported in `warnings`. |
+| `PDF_VISION_MODE` | unset | `always` reads every PDF page as an image (also `?engine=vision`). |
+| `CORS_ALLOWED_ORIGINS` | TableSomm, GitHub Pages, `localhost`, `null` | Comma-separated; replaces the default list. |
+| `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW_MS` | `20`, `900000` | Uploads per client address. |
+| `RATE_LIMIT_GLOBAL_PER_HOUR` | `150` | Uploads across all clients. |
+| `TRUST_PROXY` | `3` on Render, else `0` | Number of trusted proxy hops. |
+| `OPENAI_BASE_URL` | `https://api.openai.com` | Compatible proxy override. |
+| `PORT` | `3000` | Listen port. |
 
 \* The service still boots and responds without `OPENAI_API_KEY` — it just
 serves the deterministic parser output and includes a `notice` field in the
@@ -116,8 +135,8 @@ Health check: `GET /health` returns `wineParser.llmEnabled: true` and
   "rawDishes": [...],              // alias of extraction.dishes
   "dishes": [...],                 // TableSomm-shaped dish objects (frontend)
   "count": 42,
-  "parserVersion": "2.0.0-llm",
-  "model": "gpt-4o-mini",
+  "parserVersion": "3.0.0-llm-chunked",
+  "model": "gpt-6.1-terra",
   "acceptedInputType": "pdf"
 }
 ```
@@ -151,8 +170,8 @@ section heading on its own, a disclaimer, or an entry with no usable name.
   "rawWines": [...],
   "wines": [...],                  // TableSomm-shaped wine objects (frontend)
   "count": 233,
-  "parserVersion": "2.0.0-llm",
-  "model": "gpt-4o-mini",
+  "parserVersion": "3.0.0-llm-chunked",
+  "model": "gpt-6.1-terra",
   "acceptedInputType": "pdf"
 }
 ```

@@ -29,7 +29,6 @@ import {
   extractPdfPages,
   extractWinesWithLlm,
   mergeExtractions,
-  pageLooksLikeWine,
   toTableSommWines,
   validateAndNormalize,
   type WineLlmExtraction,
@@ -537,21 +536,15 @@ async function runMockedExtractTest() {
 
 async function runChunkingTests() {
   console.log('\n== Chunk + page filtering tests ==');
-  // pageLooksLikeWine
   const cocktailPage =
     ':: COCKTAILS :: BRISTOL STREET 17.00 Grainger\'s organic vodka, strawberries, lemon';
   const winePage =
     ':: SPARKLING :: Saracco Moscato d\'Asti, Piedmont, Italy 2024 13\nChardonnay, Sean Minor 15';
-  const spiritsPage = ':: SPIRITS :: :: WHISKEY :: Evan Williams Bardstown KY 86 proof 13.5';
-  assert(!pageLooksLikeWine(cocktailPage), 'cocktail page rejected');
-  assert(pageLooksLikeWine(winePage), 'wine page accepted');
-  assert(!pageLooksLikeWine(spiritsPage), 'spirits page rejected');
-  assert(!pageLooksLikeWine(''), 'empty page rejected');
 
   // chunkPages groups pages and emits **page-N** markers
   const pages = [
     '', // page 1 empty / cover
-    cocktailPage, // page 2 cocktails (skipped)
+    '   ', // page 2 blank (skipped)
     winePage, // page 3
     winePage, // page 4
     winePage, // page 5
@@ -571,7 +564,7 @@ async function runChunkingTests() {
     winePage +
     '\n' +
     'Pinot Noir, Argyle Reserve, Willamette Valley, OR 2023 21 41\n'.repeat(10);
-  const bigPages = ['', cocktailPage, bigText, bigText, bigText, bigText];
+  const bigPages = ['', '', bigText, bigText, bigText, bigText];
   const tinyChunks = chunkPages(bigPages, { pagesPerChunk: 4, chunkCharTarget: 500 });
   assert(
     tinyChunks.length === 4,

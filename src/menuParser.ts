@@ -749,7 +749,7 @@ export async function extractTextFromUpload(
   mimetype?: string
 ): Promise<string> {
   if (/\.pdf$/i.test(originalname) || mimetype === 'application/pdf') {
-    const result = await pdf(buffer);
+    const result = await pdf(new Uint8Array(buffer) as Buffer);
     return result.text;
   }
   if (
