@@ -8,7 +8,9 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "dev": "tsx src/server.ts",
-    "parse": "tsx src/index.ts"
+    "parse": "tsx src/index.ts",
+    "test": "node --import tsx --test test/*.test.ts && npm run test:validate",
+    "test:validate": "tsx scripts/validate-image-tiler.ts && tsx scripts/validate-menu-llm.ts && tsx scripts/validate-vision-route.ts && tsx scripts/validate-vision.ts && tsx scripts/validate-wine-llm.ts && tsx scripts/validate-wine-parser-fixture.ts && tsx scripts/validate-wine-parser.ts && tsx scripts/validate-wine-vision-parity.ts"
   },
   "keywords": [
     "pdf",
@@ -22,13 +24,14 @@
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.21.2",
-    "multer": "^1.4.5-lts.2",
+    "express-rate-limit": "^8.7.6",
+    "multer": "^2.5.0",
     "pdf-parse": "^1.1.1"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
-    "@types/multer": "^1.4.12",
+    "@types/multer": "^2.3.0",
     "@types/node": "^22.15.30",
     "@types/pdf-parse": "^1.1.5",
     "tsx": "^4.19.4",

@@ -1,8 +1,8 @@
 /**
- * Shared OpenAI chat-completions client used by the wine and meal-menu LLM
- * parsers. Lightweight on purpose: a single JSON-response call plus a JSON
- * parser that tolerates accidental markdown fences.
+ * Shared OpenAI Chat Completions client for the wine and meal-menu parsers:
+ * model/effort resolution, strict JSON schema output, timeout, and retry.
  */
+import type { JsonSchemaSpec } from './schemas.js';
 
 export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
 
@@ -11,133 +11,200 @@ export type LlmCallOptions = {
   model?: string;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  reasoningEffort?: string;
+  timeoutMs?: number;
+  maxRetries?: number;
+  /** Base backoff delay; tests set this to 0. */
+  retryDelayMs?: number;
 };
 
-export async function callOpenAiJson(
-  messages: ChatMessage[],
-  options: LlmCallOptions & { defaultModel: string; modelEnvVar?: string }
-): Promise<string> {
-  const apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'OPENAI_API_KEY is not set. Configure the environment variable to enable LLM extraction.'
-    );
-  }
-  const envModel = options.modelEnvVar ? process.env[options.modelEnvVar] : undefined;
-  const model = options.model ?? envModel ?? options.defaultModel;
-  const baseUrl = (options.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com').replace(/\/$/, '');
-  const fetchFn = options.fetchImpl ?? (globalThis as any).fetch;
-  if (typeof fetchFn !== 'function') {
-    throw new Error('global fetch is not available; upgrade Node to >= 18 or pass fetchImpl.');
-  }
+type CallConfig = LlmCallOptions & {
+  defaultModel?: string;
+  modelEnvVar?: string;
+  schema?: JsonSchemaSpec;
+};
 
-  const res = await fetchFn(`${baseUrl}/v1/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-      messages
-    })
-  });
+export const DEFAULT_MODEL = 'gpt-6.1-terra';
+export const DEFAULT_REASONING_EFFORT = 'medium';
+const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+// Shut down (or shutting down by 2027-01-14) per
+// https://developers.openai.com/api/docs/deprecations
+const RETIRED_MODEL_RE = /^(gpt-4o(-mini)?|gpt-4\.1(-mini|-nano)?|gpt-5(-mini|-nano)?)(-\d{4}-\d{2}-\d{2})?$/;
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`OpenAI request failed: ${res.status} ${res.statusText} ${body}`.trim());
-  }
-  const data: any = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string') {
-    throw new Error('OpenAI response did not contain message content');
-  }
-  return content;
+const warned = new Set<string>();
+function warnOnce(message: string): void {
+  if (warned.has(message)) return;
+  warned.add(message);
+  console.warn(message);
 }
 
-/**
- * Multimodal counterpart to {@link callOpenAiJson}. Sends one or more images
- * (as `data:image/...;base64,...` URLs) alongside a system + text user prompt
- * to OpenAI's chat completions endpoint with `response_format=json_object`.
- *
- * Used by the wine and meal vision pipelines when the PDF carries no
- * extractable text or when the upload is itself an image.
- */
+export function resolveModel(modelEnvVar?: string, explicit?: string): string {
+  const requested =
+    explicit?.trim() || (modelEnvVar ? process.env[modelEnvVar]?.trim() : '') || DEFAULT_MODEL;
+  if (RETIRED_MODEL_RE.test(requested)) {
+    warnOnce(
+      `[llm] ${modelEnvVar ?? 'model'}=${requested} is retired or retiring; using ${DEFAULT_MODEL}.`
+    );
+    return DEFAULT_MODEL;
+  }
+  return requested;
+}
+
+/** e.g. MENU_PARSER_REASONING_EFFORT, then LLM_REASONING_EFFORT, then medium. */
+export function resolveReasoningEffort(modelEnvVar?: string, explicit?: string): string {
+  const specific = modelEnvVar?.replace(/_MODEL$/, '_REASONING_EFFORT');
+  const requested = (
+    explicit ||
+    (specific ? process.env[specific] : '') ||
+    process.env.LLM_REASONING_EFFORT ||
+    DEFAULT_REASONING_EFFORT
+  )
+    .trim()
+    .toLowerCase();
+  if (EFFORTS.includes(requested)) return requested;
+  warnOnce(`[llm] Unsupported reasoning effort "${requested}"; using ${DEFAULT_REASONING_EFFORT}.`);
+  return DEFAULT_REASONING_EFFORT;
+}
+
+/** `message` is safe to show clients: it never contains the upstream body. */
+export class LlmError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly retryable = false,
+    /** Every further call would fail too (bad key, unknown model, no quota). */
+    readonly fatal = false
+  ) {
+    super(message);
+    this.name = 'LlmError';
+  }
+}
+
+function envInt(name: string, fallback: number): number {
+  const n = Number(process.env[name]);
+  return process.env[name] && Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function attempt(
+  url: string,
+  init: RequestInit,
+  fetchFn: typeof fetch,
+  timeoutMs: number
+): Promise<{ content: string } | { error: LlmError; retryAfterMs?: number }> {
+  let res: Response;
+  let data: any;
+  try {
+    res = await fetchFn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    if (res.ok) data = await res.json();
+  } catch (err) {
+    console.error('[llm] request error:', err instanceof Error ? err.message : err);
+    const timedOut = (err as Error)?.name === 'TimeoutError';
+    return {
+      error: new LlmError(
+        timedOut ? 'The AI model timed out.' : 'Could not reach the AI model.',
+        undefined,
+        true
+      )
+    };
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    console.error(`[llm] upstream ${res.status}: ${body.slice(0, 500)}`);
+    const quota = body.includes('insufficient_quota');
+    const retryable = !quota && (res.status === 408 || res.status === 409 || res.status === 429 || res.status >= 500);
+    const fatal = quota || [401, 403, 404].includes(res.status) || body.includes('model_not_found');
+    const after = Number(res.headers?.get?.('retry-after'));
+    return {
+      error: new LlmError(`The AI model request failed (status ${res.status}).`, res.status, retryable, fatal),
+      retryAfterMs: Number.isFinite(after) && after > 0 ? Math.min(after * 1000, 30_000) : undefined
+    };
+  }
+  const choice = data?.choices?.[0];
+  if (choice?.finish_reason === 'length') {
+    return { error: new LlmError('The AI model response was cut off before it finished.') };
+  }
+  if (choice?.message?.refusal) {
+    return { error: new LlmError('The AI model declined to read this content.') };
+  }
+  const content = choice?.message?.content;
+  if (typeof content !== 'string') {
+    return { error: new LlmError('The AI model returned an empty response.') };
+  }
+  return { content };
+}
+
+async function postChat(messages: unknown[], options: CallConfig): Promise<string> {
+  const apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    throw new LlmError(
+      'OPENAI_API_KEY is not set. Configure the environment variable to enable LLM extraction.',
+      undefined,
+      false,
+      true
+    );
+  }
+  const baseUrl = (options.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com').replace(/\/$/, '');
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  // No temperature: reasoning models reject it unless reasoning_effort is "none".
+  const init: RequestInit = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model: resolveModel(options.modelEnvVar, options.model),
+      reasoning_effort: resolveReasoningEffort(options.modelEnvVar, options.reasoningEffort),
+      response_format: options.schema
+        ? { type: 'json_schema', json_schema: { ...options.schema, strict: true } }
+        : { type: 'json_object' },
+      messages
+    })
+  };
+  const timeoutMs = options.timeoutMs ?? envInt('LLM_TIMEOUT_MS', 180_000);
+  const maxRetries = options.maxRetries ?? envInt('LLM_MAX_RETRIES', 2);
+  const baseDelay = options.retryDelayMs ?? 1000;
+
+  for (let i = 0; ; i++) {
+    const out = await attempt(`${baseUrl}/v1/chat/completions`, init, fetchFn, timeoutMs);
+    if ('content' in out) return out.content;
+    if (!out.error.retryable || i >= maxRetries) throw out.error;
+    await sleep(out.retryAfterMs ?? baseDelay * 2 ** i * (1 + Math.random() / 2));
+  }
+}
+
+export async function callOpenAiJson(messages: ChatMessage[], options: CallConfig = {}): Promise<string> {
+  return postChat(messages, options);
+}
+
 export type VisionImage = {
   /** `data:image/...;base64,...` URL or absolute https URL. */
   url: string;
-  /** Optional "low" / "high" / "auto" detail hint forwarded to the API. */
   detail?: 'low' | 'high' | 'auto';
 };
 
-export type VisionPromptInput = {
-  system: string;
-  userText: string;
-  images: VisionImage[];
-};
+export type VisionPromptInput = { system: string; userText: string; images: VisionImage[] };
 
 export async function callOpenAiVisionJson(
   input: VisionPromptInput,
-  options: LlmCallOptions & { defaultModel: string; modelEnvVar?: string }
+  options: CallConfig = {}
 ): Promise<string> {
-  const apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'OPENAI_API_KEY is not set. Configure the environment variable to enable LLM vision extraction.'
-    );
-  }
-  const envModel = options.modelEnvVar ? process.env[options.modelEnvVar] : undefined;
-  const model = options.model ?? envModel ?? options.defaultModel;
-  const baseUrl = (options.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com').replace(/\/$/, '');
-  const fetchFn = options.fetchImpl ?? (globalThis as any).fetch;
-  if (typeof fetchFn !== 'function') {
-    throw new Error('global fetch is not available; upgrade Node to >= 18 or pass fetchImpl.');
-  }
-
   if (!input.images || input.images.length === 0) {
     throw new Error('callOpenAiVisionJson requires at least one image');
   }
-
-  const userContent: Array<
-    | { type: 'text'; text: string }
-    | { type: 'image_url'; image_url: { url: string; detail?: 'low' | 'high' | 'auto' } }
-  > = [{ type: 'text', text: input.userText }];
-  for (const img of input.images) {
-    userContent.push({
+  const content = [
+    { type: 'text', text: input.userText },
+    ...input.images.map((img) => ({
       type: 'image_url',
       image_url: img.detail ? { url: img.url, detail: img.detail } : { url: img.url }
-    });
-  }
-
-  const res = await fetchFn(`${baseUrl}/v1/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: input.system },
-        { role: 'user', content: userContent }
-      ]
-    })
-  });
-
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`OpenAI vision request failed: ${res.status} ${res.statusText} ${body}`.trim());
-  }
-  const data: any = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string') {
-    throw new Error('OpenAI vision response did not contain message content');
-  }
-  return content;
+    }))
+  ];
+  return postChat(
+    [
+      { role: 'system', content: input.system },
+      { role: 'user', content }
+    ],
+    options
+  );
 }
 
 export function parseLlmJson(raw: string): unknown {

@@ -277,7 +277,7 @@ function runBinary(binary: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     let proc;
     try {
-      proc = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      proc = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: 60_000 });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {

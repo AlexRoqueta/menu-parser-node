@@ -528,7 +528,7 @@ async function main() {
 
   const absoluteInput = path.resolve(process.cwd(), inputPath);
   const dataBuffer = await fs.readFile(absoluteInput);
-  const result = await pdf(dataBuffer);
+  const result = await pdf(new Uint8Array(dataBuffer) as Buffer);
   const parsed = parseMenuText(result.text, path.basename(absoluteInput));
 
   const rawOut = path.resolve(process.cwd(), 'output.raw.txt');
